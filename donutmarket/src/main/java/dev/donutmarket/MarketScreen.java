@@ -3,7 +3,6 @@ package dev.donutmarket;
 import java.util.*;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
@@ -11,7 +10,7 @@ import net.minecraft.util.FormattedCharSequence;
 /** Sidebar on the left, scrolling panel on the right. */
 public class MarketScreen extends Screen {
     private static final String[] TABS = {"Metas", "New meta", "Old meta", "Beginner meta",
-        "Baltop meta", "Flips", "Spikes & dips", "Crafts", "My farms", "Setup"};
+        "Baltop meta", "Flips", "Spikes & dips", "Crafts", "My farms", "How to scan"};
     private static String tab = "Metas";            // remembered between openings
 
     private final DonutMarketClient mod;
@@ -21,7 +20,6 @@ public class MarketScreen extends Screen {
     private List<Integer> colors = new ArrayList<>();
     private int scroll, request;
     private int left, top, w, h;
-    private EditBox keyBox;
 
     MarketScreen(DonutMarketClient mod, Market market) {
         super(Component.literal("Donut Market"));
@@ -43,28 +41,6 @@ public class MarketScreen extends Screen {
             b.active = !name.equals(tab);
             addRenderableWidget(b);
         }
-        addRenderableWidget(Button.builder(Component.literal("Scan"), x -> show(() -> {
-            market.scan();
-            return List.of("Scan done. Pick a tab.");
-        })).pos(left + w - 56, top + 4).size(50, 16).build());
-
-        keyBox = null;
-        if (tab.equals("Setup")) {
-            keyBox = new EditBox(font, left + 110, top + 80, w - 126, 18, Component.literal("API key"));
-            keyBox.setMaxLength(200);
-            addRenderableWidget(keyBox);
-            addRenderableWidget(Button.builder(Component.literal("Save key and scan"), x -> {
-                String key = keyBox.getValue().trim();
-                if (key.isEmpty()) return;
-                keyBox.setValue("");
-                show(() -> {
-                    market.data.key = key;
-                    market.save();
-                    market.scan();
-                    return List.of("Key saved and scan done.");
-                });
-            }).pos(left + 110, top + 104).size(120, 18).build());
-        }
         show(content(tab));
     }
 
@@ -74,14 +50,14 @@ public class MarketScreen extends Screen {
             case "New meta" -> () -> market.moving(true);
             case "Old meta" -> () -> market.moving(false);
             case "Beginner meta" -> market::beginner;
-            case "Baltop meta" -> () -> market.data.key.isEmpty() ? List.of("Add your API key in Setup first.") : market.rich();
+            case "Baltop meta" -> market::rich;
             case "Flips" -> market::flips;
             case "Spikes & dips" -> market::trends;
             case "Crafts" -> market::crafts;
             case "My farms" -> () -> market.data.farms.isEmpty()
                 ? List.of("No farms saved. Use /market farm add <name> <buildCost>, then output and input.")
                 : market.data.farms.keySet().stream().flatMap(n -> market.farm(n).stream()).toList();
-            default -> () -> List.of("Run /api in game, paste the key in the box, then press the button.");
+            default -> () -> List.of("1. Type /ah.", "2. Flip through pages. Searching kelp, bone block and so on helps.", "3. Close it and press J.", "", market.status());
         };
     }
 
@@ -89,7 +65,7 @@ public class MarketScreen extends Screen {
         int mine = ++request;               // ignore answers for a tab you already left
         set(List.of("Loading..."));
         mod.load(job, result -> {
-            if (mine == request) set(result.isEmpty() ? List.of("Nothing yet. Press Scan.") : result);
+            if (mine == request) set(result.isEmpty() ? List.of("Nothing yet. Open /ah first.") : result);
         });
     }
 
@@ -115,7 +91,7 @@ public class MarketScreen extends Screen {
         }
     }
 
-    private int panelTop() { return top + (tab.equals("Setup") ? 130 : 30); }
+    private int panelTop() { return top + 30; }
     private int rows() { return Math.max(1, (top + h - 8 - panelTop()) / 11); }
 
     @Override

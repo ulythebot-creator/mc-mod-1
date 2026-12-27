@@ -1,12 +1,9 @@
 package dev.donutmarket;
 
-import com.google.gson.*;
+import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.*;
 import java.nio.file.*;
-import java.time.Duration;
 import java.util.*;
 
 /** All market logic. No Minecraft classes in here. */
@@ -16,7 +13,7 @@ public class Market {
         Map<String, Double> out = new TreeMap<>(), in = new TreeMap<>();
     }
     public static class Data {
-        String key = "";
+        Set<String> rich = new TreeSet<>();                        // names you copied from /baltop
         Map<String, Farm> farms = new TreeMap<>();
         Map<String, Double> manual = new TreeMap<>();      // your own /sell or /order prices
         List<Map<String, Double>> history = new ArrayList<>(); // one price snapshot per scan
@@ -52,7 +49,8 @@ public class Market {
 
     private final Path file;
     private final Gson gson = new Gson();
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    private final Map<String, Seen> seen = new HashMap<>();
+    private long lastSnapshot;
     Data data = new Data();
     private List<Sale> sold = List.of(), listed = List.of();
     private Map<String, Double> prices = Map.of();
@@ -76,60 +74,62 @@ public class Market {
         return s.toLowerCase(Locale.ROOT).trim().replace("minecraft:", "").replace(' ', '_');
     }
 
-    private JsonElement get(String path) throws Exception {
-        HttpRequest req = HttpRequest.newBuilder(URI.create("https://api.donutsmp.net/v1/" + path))
-            .timeout(Duration.ofSeconds(15))
-            .header("Authorization", "Bearer " + data.key).header("Accept", "application/json").build();
-        HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
-        if (res.statusCode() != 200) throw new IOException("API said HTTP " + res.statusCode()
-            + (res.statusCode() == 401 ? " (bad key, get a new one with /api)" : ""));
-        return JsonParser.parseString(res.body()).getAsJsonObject().get("result");
+    record Seen(Sale sale, long time) {}
+    static final java.util.regex.Pattern PRICE = java.util.regex.Pattern.compile(
+        "(?i)(?:price:?\\s*\\$?|\\$)\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*([kmbt]\\b)?");
+
+    /** Total price from an item's tooltip lines, or 0 if there is none. */
+    static double readPrice(List<String> lore) {
+        for (String line : lore) {
+            var m = PRICE.matcher(line);
+            if (!m.find()) continue;
+            double v = Double.parseDouble(m.group(1).replace(",", ""));
+            String unit = m.group(2) == null ? "" : m.group(2).toLowerCase(Locale.ROOT);
+            return v * switch (unit) { case "k" -> 1e3; case "m" -> 1e6; case "b" -> 1e9; case "t" -> 1e12; default -> 1; };
+        }
+        return 0;
     }
 
-    static List<Sale> parse(JsonElement result) {
-        List<Sale> out = new ArrayList<>();
-        if (result == null || !result.isJsonArray()) return out;
-        for (JsonElement e : result.getAsJsonArray()) {
-            try {
-                JsonObject o = e.getAsJsonObject(), item = o.getAsJsonObject("item");
-                String name = id(item.get("id").getAsString());
-                if (name.contains("shulker_box")) continue;              // price is for the contents
-                if (item.has("enchants") && item.get("enchants").toString().contains("level")) continue;
-                int count = Math.max(1, item.get("count").getAsInt());
-                String seller = o.getAsJsonObject("seller").get("name").getAsString();
-                out.add(new Sale(name, o.get("price").getAsDouble() / count, count, seller));
-            } catch (RuntimeException ignored) {} // skip odd entries
+    static String readSeller(List<String> lore) {
+        for (String line : lore) {
+            int i = line.toLowerCase(Locale.ROOT).indexOf("seller:");
+            if (i >= 0) return line.substring(i + 7).trim();
         }
-        return out;
+        return "?";
+    }
+
+    /** Listings from an auction page the player has open. Returns spikes when a new snapshot is taken. */
+    List<String> observe(List<Sale> page) {
+        long now = System.currentTimeMillis();
+        for (Sale x : page) seen.put(x.item + "|" + x.seller + "|" + x.count + "|" + x.unit, new Seen(x, now));
+        seen.values().removeIf(v -> now - v.time > 6 * 3_600_000L);
+        sold = seen.values().stream().map(Seen::sale).toList();
+        listed = seen.values().stream().filter(v -> now - v.time < 600_000).map(Seen::sale).toList();
+        Map<String, List<Double>> by = new HashMap<>();
+        for (Sale x : sold) by.computeIfAbsent(x.item, k -> new ArrayList<>()).add(x.unit);
+        Map<String, Double> current = new HashMap<>();
+        by.forEach((k, v) -> {
+            if (v.size() >= 3) current.put(k, v.stream().sorted().toList().get(v.size() / 4)); // low end of asking prices
+        });
+        prices = current;
+        if (current.isEmpty() || now - lastSnapshot < 600_000) return List.of();
+        lastSnapshot = now;
+        while (data.times.size() < data.history.size()) data.times.add(0L);
+        data.history.add(current);
+        data.times.add(now);
+        while (data.history.size() > 500) { data.history.remove(0); data.times.remove(0); }
+        save();
+        return trends();
+    }
+
+    String status() {
+        return sold.size() + " listings read, " + prices.size() + " items priced. Open /ah and flip pages to add more.";
     }
 
     static double median(List<Double> v) {
         List<Double> s = v.stream().sorted().toList();
         int n = s.size();
         return n == 0 ? 0 : (s.get((n - 1) / 2) + s.get(n / 2)) / 2;
-    }
-
-    /** Slow (network). Call off the game thread. About 30 requests, API limit is 250 a minute. */
-    synchronized List<String> scan() throws Exception {
-        List<Sale> s = new ArrayList<>(), l = new ArrayList<>();
-        for (int p = 1; p <= 10; p++) s.addAll(parse(get("auction/transactions/" + p)));
-        for (int p = 1; p <= 20; p++) l.addAll(parse(get("auction/list/" + p)));
-        return load(s, l);
-    }
-
-    List<String> load(List<Sale> s, List<Sale> l) {
-        sold = s; listed = l;
-        Map<String, List<Double>> by = new HashMap<>();
-        for (Sale x : s) by.computeIfAbsent(x.item, k -> new ArrayList<>()).add(x.unit);
-        Map<String, Double> now = new HashMap<>();
-        by.forEach((k, v) -> { if (v.size() >= 3) now.put(k, median(v)); });
-        prices = now;
-        while (data.times.size() < data.history.size()) data.times.add(0L);
-        data.history.add(now);
-        data.times.add(System.currentTimeMillis());
-        while (data.history.size() > 500) { data.history.remove(0); data.times.remove(0); }
-        save();
-        return trends();
     }
 
     double price(String item) {
@@ -272,8 +272,8 @@ public class Market {
             if (volume.getOrDefault(x.item, 0) < 5 || x.unit > p * 0.7) continue;
             double gain = (p - x.unit) * x.count;
             if (gain >= 10_000) found.add(new Flip(x.count + "x " + x.item + " from " + x.seller + " for "
-                + money(x.unit * x.count) + ", sells around " + money(p * x.count) + " (" + volume.get(x.item)
-                + " recent sales)", gain));
+                + money(x.unit * x.count) + ", others ask about " + money(p * x.count) + " (" + volume.get(x.item)
+                + " listings seen)", gain));
         }
         return found.stream().sorted(Comparator.comparingDouble(Flip::gain).reversed()).limit(8).map(Flip::text).toList();
     }
@@ -311,34 +311,15 @@ public class Market {
         return out;
     }
 
-    /** Guesses only: the API does not say what farm anyone owns. */
-    synchronized List<String> rich() throws Exception {
+    /** What the players you listed from /baltop have been seen selling. */
+    List<String> rich() {
+        if (data.rich.isEmpty()) return List.of("Type /baltop, then add names with /market rich <name>.");
         List<String> out = new ArrayList<>();
-        JsonArray top = get("leaderboards/money/1").getAsJsonArray();
-        for (int i = 0; i < Math.min(10, top.size()); i++) {
-            JsonObject p = top.get(i).getAsJsonObject();
-            String name = p.get("username").getAsString();
-            Map<String, Double> sales = new HashMap<>();
-            for (List<Sale> list : List.of(sold, listed))
-                for (Sale x : list) if (x.seller.equalsIgnoreCase(name)) sales.merge(x.item, x.unit * x.count, Double::sum);
-            String guess;
-            if (!sales.isEmpty()) {
-                guess = "selling " + String.join(", ", sales.entrySet().stream()
-                    .sorted(Map.Entry.<String, Double>comparingByValue().reversed()).limit(3).map(Map.Entry::getKey).toList());
-            } else {
-                JsonObject s = get("stats/" + name).getAsJsonObject();
-                double hours = Math.max(1, num(s, "playtime") / 3_600_000);
-                if (num(s, "mobs_killed") / hours > 500) guess = "maybe mob or spawner farms (very high mob kills)";
-                else if (num(s, "broken_blocks") / hours > 2000) guess = "maybe mining or block farms (very high blocks broken)";
-                else if (num(s, "money_made_from_sell") > num(s, "money")) guess = "maybe /sell farming";
-                else guess = "unclear, could be trading or payments";
-            }
-            out.add((i + 1) + ". " + name + " " + money(p.get("value").getAsDouble()) + ": " + guess);
+        for (String name : data.rich) {
+            Set<String> items = new TreeSet<>();
+            for (Sale x : sold) if (x.seller.equalsIgnoreCase(name)) items.add(x.item);
+            out.add(name + ": " + (items.isEmpty() ? "no listings seen yet" : "selling " + String.join(", ", items)));
         }
         return out;
-    }
-
-    static double num(JsonObject o, String key) {
-        try { return o.get(key).getAsDouble(); } catch (RuntimeException e) { return 0; }
     }
 }

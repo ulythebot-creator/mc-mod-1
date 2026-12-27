@@ -4,7 +4,13 @@ import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
+import java.util.ArrayList;
 import java.util.List;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.ItemLore;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -29,6 +35,36 @@ public class DonutMarketClient implements ClientModInitializer {
         t.setDaemon(true);
         return t;
     });
+
+    private int ticks;
+
+    /** Only looks at an auction page you opened yourself. Never clicks or sends anything. */
+    private void readAuction(Minecraft client) {
+        var server = client.getCurrentServer();
+        if (server == null || !server.ip.toLowerCase().contains("donutsmp")) return;
+        if (!(client.gui.screen() instanceof AbstractContainerScreen<?> screen)) return;
+        if (!screen.getTitle().getString().toLowerCase().contains("auction")) return;
+        var slots = screen.getMenu().slots;
+        List<Market.Sale> page = new ArrayList<>();
+        for (int i = 0; i < slots.size() - 36; i++) {       // skip your own inventory
+            ItemStack stack = slots.get(i).getItem();
+            ItemLore lore = stack.get(DataComponents.LORE);
+            if (stack.isEmpty() || lore == null || stack.isEnchanted()) continue;
+            String item = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+            List<String> lines = lore.lines().stream().map(Component::getString).toList();
+            double total = Market.readPrice(lines);
+            if (total <= 0 || item.contains("shulker_box")) continue;
+            page.add(new Market.Sale(item, total / stack.getCount(), stack.getCount(), Market.readSeller(lines)));
+        }
+        if (page.isEmpty()) return;
+        worker.submit(() -> {
+            List<String> alerts = market.observe(page).stream().limit(5).toList();
+            client.execute(() -> {
+                if (client.player != null)
+                    alerts.forEach(a -> client.player.sendSystemMessage(Component.literal("[Market] " + a)));
+            });
+        });
+    }
 
     interface Job { List<String> run() throws Exception; }
 
@@ -86,26 +122,24 @@ public class DonutMarketClient implements ClientModInitializer {
         KeyMapping open = KeyMappingHelper.registerKeyMapping(
             new KeyMapping("key.donutmarket.open", InputConstants.KEY_J, KeyMapping.Category.MISC));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (++ticks % 10 == 0) readAuction(client);
             while (open.consumeClick()) {
                 if (client.gui.screen() == null) client.gui.setScreen(new MarketScreen(this, market));
             }
         });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(literal("market")
-            .then(literal("key").then(argument("key", StringArgumentType.greedyString()).executes(c -> run(c, () -> {
-                market.data.key = word(c, "key").trim();
-                market.save();
-                return List.of("Key saved. Now run /market scan");
-            }))))
-            .then(simple("scan", () -> {
-                List<String> t = market.scan();
-                return t.isEmpty() ? List.of("Scan done. Spikes need 4+ scans of history.") : t;
-            }))
+            .then(simple("seen", () -> List.of(market.status())))
             .then(simple("metas", () -> market.metas()))
             .then(simple("trends", () -> market.trends()))
             .then(simple("flips", () -> market.flips()))
             .then(simple("crafts", () -> market.crafts()))
-            .then(simple("rich", () -> market.rich()))
+            .then(simple("rich", () -> market.rich())
+                .then(argument("item", StringArgumentType.word()).executes(c -> run(c, () -> {
+                    market.data.rich.add(word(c, "item"));
+                    market.save();
+                    return List.of("Added.");
+                }))))
             .then(literal("price").then(argument("item", StringArgumentType.word())
                 .executes(c -> run(c, () -> List.of(market.priceLine(Market.id(word(c, "item"))))))))
             .then(literal("setprice").then(argument("item", StringArgumentType.word())
@@ -136,22 +170,5 @@ public class DonutMarketClient implements ClientModInitializer {
                         .executes(c -> run(c, () -> market.farm(word(c, "farm")))))))
         ));
 
-        // Rescan every 10 minutes and announce spikes and dips.
-        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "donutmarket-timer");
-            t.setDaemon(true);
-            return t;
-        });
-        timer.scheduleWithFixedDelay(() -> worker.submit(() -> {
-            Minecraft mc = Minecraft.getInstance();
-            var server = mc.getCurrentServer();
-            if (market.data.key.isEmpty() || server == null || !server.ip.toLowerCase().contains("donutsmp")) return;
-            try {
-                List<String> alerts = market.scan().stream().limit(5).toList();
-                mc.execute(() -> {
-                    if (mc.player != null) alerts.forEach(a -> mc.player.sendSystemMessage(Component.literal("[Market] " + a)));
-                });
-            } catch (Exception ignored) {} // try again next round
-        }), 10, 10, TimeUnit.MINUTES);
     }
 }
